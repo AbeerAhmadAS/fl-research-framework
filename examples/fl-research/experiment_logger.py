@@ -18,6 +18,8 @@
 # Strategy-specific metrics should NOT be calculated here.
 
 import csv
+import json
+import math
 import os
 import platform
 import time
@@ -95,7 +97,12 @@ class ExperimentLogger:
         # This guarantees that clients with zero participation are
         # included in Jain's Fairness Index.
         # ---------------------------------------------------------
-        self.participation = defaultdict(int)
+        self.participation = defaultdict(int)  # Selection counts (legacy name)
+        self.success_participation = defaultdict(int)
+        self._selection_recorded = set()
+        self._fit_recorded = set()
+        self._extra_fields = []
+        self._extra_round = defaultdict(dict)
 
         # ---------------------------------------------------------
         # Per-round state
@@ -148,8 +155,17 @@ class ExperimentLogger:
             "max_participation",
             "converged",
             "time_to_target_sec",
+            "failed_clients",
+            "num_failed_clients",
+            "success_jain_fairness",
+            "selection_duration_sec",
+            "profile_upload_bytes",
+            "profile_download_bytes",
+            "total_profile_bytes",
+            "total_communication_including_profiles_bytes",
         ]
 
+        fieldnames += self._extra_fields
         with open(
             self.round_csv,
             "w",
@@ -230,10 +246,13 @@ class ExperimentLogger:
         Do not pass Flower/Ray proxy IDs here.
         """
 
-        selected_client_ids = [
-            str(cid)
-            for cid in selected_client_ids
-        ]
+        selected_client_ids = [str(cid) for cid in selected_client_ids]
+        self._validate_ids(selected_client_ids)
+        if len(set(selected_client_ids)) != len(selected_client_ids):
+            raise ValueError("Duplicate selected logical client IDs")
+        if server_round in self._selection_recorded:
+            raise ValueError(f"Selection already recorded for round {server_round}")
+        self._selection_recorded.add(server_round)
 
         if server_round not in self.round_data:
             self.round_data[server_round] = {}
@@ -275,10 +294,22 @@ class ExperimentLogger:
 
         data = self.round_data[server_round]
 
-        successful_client_ids = [
-            str(cid)
-            for cid in successful_client_ids
-        ]
+        successful_client_ids = [str(cid) for cid in successful_client_ids]
+        self._validate_ids(successful_client_ids)
+        if server_round in self._fit_recorded:
+            raise ValueError(f"Fit already recorded for round {server_round}")
+        if server_round not in self._selection_recorded:
+            raise ValueError(f"Selection missing for round {server_round}")
+        if len(set(successful_client_ids)) != len(successful_client_ids):
+            raise ValueError("Duplicate successful logical client IDs")
+        if not set(successful_client_ids).issubset(set(data["selected_clients"])):
+            raise ValueError("Successful clients must be selected clients")
+        arrays = [train_losses, num_examples, fit_durations, samples_per_second, gpu_memory_mb]
+        if any(len(x) != len(successful_client_ids) for x in arrays):
+            raise ValueError("Fit metrics must have one value per successful client")
+        self._fit_recorded.add(server_round)
+        for cid in successful_client_ids:
+            self.success_participation[cid] += 1
 
         selected_client_ids = data.get(
             "selected_clients",
@@ -300,6 +331,11 @@ class ExperimentLogger:
         self.round_duration[
             server_round
         ] = round_duration_sec
+        if "total_profile_bytes" in data:
+            data["total_communication_including_profiles_bytes"] = (
+                int(model_bytes) * (len(selected_client_ids) + len(successful_client_ids))
+                + data["total_profile_bytes"]
+            )
 
         # ---------------------------------------------------------
         # Common fit metrics
@@ -407,8 +443,13 @@ class ExperimentLogger:
         # ---------------------------------------------------------
         # Store round data
         # ---------------------------------------------------------
+        failed_client_ids = [cid for cid in selected_client_ids if cid not in set(successful_client_ids)]
+        success_fairness = jain_fairness([self.success_participation.get(str(i), 0) for i in range(self.num_clients)])
         data.update(
             {
+                "failed_clients": failed_client_ids,
+                "num_failed_clients": len(failed_client_ids),
+                "success_jain_fairness": success_fairness,
                 "successful_clients":
                     successful_client_ids,
 
@@ -561,8 +602,17 @@ class ExperimentLogger:
             "max_participation",
             "converged",
             "time_to_target_sec",
+            "failed_clients",
+            "num_failed_clients",
+            "success_jain_fairness",
+            "selection_duration_sec",
+            "profile_upload_bytes",
+            "profile_download_bytes",
+            "total_profile_bytes",
+            "total_communication_including_profiles_bytes",
         ]
 
+        fieldnames += self._extra_fields
         with open(
             self.round_csv,
             "w",
@@ -729,4 +779,67 @@ class ExperimentLogger:
                         ),
                 }
 
+                row.update({
+                    "failed_clients": "|".join(data.get("failed_clients", [])),
+                    "num_failed_clients": data.get("num_failed_clients", 0),
+                    "success_jain_fairness": data.get("success_jain_fairness", 0.0),
+                    "selection_duration_sec": data.get("selection_duration_sec", ""),
+                    "profile_upload_bytes": data.get("profile_upload_bytes", 0),
+                    "profile_download_bytes": data.get("profile_download_bytes", 0),
+                    "total_profile_bytes": data.get("total_profile_bytes", 0),
+                    "total_communication_including_profiles_bytes": data.get("total_communication_including_profiles_bytes", ""),
+                })
+                row.update(self._extra_round.get(server_round, {}))
                 writer.writerow(row)
+    # =============================================================
+    # EXTENSIONS: Strategy-specific data without changing formulas
+    # =============================================================
+    def _validate_ids(self, ids):
+        for cid in ids:
+            if not cid.isdecimal() or not 0 <= int(cid) < self.num_clients:
+                raise ValueError(
+                    f"Expected logical CID in 0..{self.num_clients - 1}; got {cid!r}. "
+                    "Resolve Flower proxy IDs before logging."
+                )
+
+    def record_strategy_metrics(self, server_round: int, metrics: Dict):
+        """Flat scalar metrics, e.g. avg_work_ratio or avg_oort_utility."""
+        if server_round not in self.round_data:
+            self.round_data[server_round] = {}
+        reserved = set(self._common_fields())
+        for key, value in metrics.items():
+            if key in reserved:
+                raise ValueError(f"Cannot override common metric: {key}")
+            if not isinstance(value, (str, int, float, bool)) and value is not None:
+                raise TypeError(f"Non-scalar metric {key}: {type(value).__name__}")
+            if key not in self._extra_fields:
+                self._extra_fields.append(key)
+            self._extra_round[server_round][key] = value
+
+    def _common_fields(self):
+        return (
+            'round selected_clients successful_clients num_selected_clients '
+            'num_successful_clients avg_train_loss avg_accuracy avg_eval_loss '
+            'round_duration_sec avg_fit_duration_sec total_fit_duration_sec '
+            'avg_samples_per_second avg_gpu_memory_mb model_bytes download_bytes '
+            'upload_bytes total_transmitted_bytes total_transmitted_mb jain_fairness '
+            'participation_std min_participation max_participation converged '
+            'time_to_target_sec failed_clients num_failed_clients success_jain_fairness '
+            'selection_duration_sec profile_upload_bytes profile_download_bytes '
+            'total_profile_bytes total_communication_including_profiles_bytes'
+        ).split()
+
+    def record_selection_duration(self, server_round: int, duration_sec: float):
+        if duration_sec < 0 or not math.isfinite(duration_sec):
+            raise ValueError('Invalid selection duration')
+        self.round_data.setdefault(server_round, {})['selection_duration_sec'] = float(duration_sec)
+
+    def record_profile_communication(self, server_round: int, upload_bytes: int, download_bytes: int):
+        if min(upload_bytes, download_bytes) < 0:
+            raise ValueError('Communication bytes must be nonnegative')
+        data = self.round_data.setdefault(server_round, {})
+        data['profile_upload_bytes'] = int(upload_bytes)
+        data['profile_download_bytes'] = int(download_bytes)
+        data['total_profile_bytes'] = int(upload_bytes + download_bytes)
+        if 'total_transmitted_bytes' in data:
+            data['total_communication_including_profiles_bytes'] = data['total_transmitted_bytes'] + data['total_profile_bytes']

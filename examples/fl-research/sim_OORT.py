@@ -8,7 +8,7 @@ from flwr.common import Scalar
 # File linking:
 # Retrieves clients from client_factory1.py
 # Retrieves strategy from OORT_with_logging.py
-from client_factory1 import client_fn
+from client_proposed import client_fn
 from OORT_with_logging import OORTWithClientLogging
 
 
@@ -78,6 +78,7 @@ def fit_config(server_round: int):
     return {
         "server_round": server_round,
         "local_epochs": LOCAL_EPOCHS,
+        "enable_oort_utility": True,
     }
 
 

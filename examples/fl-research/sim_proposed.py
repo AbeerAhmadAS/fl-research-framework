@@ -1,4 +1,15 @@
 import os
+# Require project-local cache paths before importing the client module.
+# Never silently write to the shared host's home-directory cache.
+_PROJECT_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../.."))
+os.environ.setdefault("FL_PROJECT_ROOT", _PROJECT_ROOT)
+os.environ.setdefault(
+    "SYSTEM_PROFILE_CACHE_DIR", os.path.join(_PROJECT_ROOT, "results/system_profile_cache")
+)
+os.environ.setdefault(
+    "DATA_PROFILE_CACHE_DIR", os.path.join(_PROJECT_ROOT, "results/data_profile_cache")
+)
+os.environ["TORCH_HOME"] = os.path.join(_PROJECT_ROOT, ".torch")
 from typing import Dict, List, Tuple
 
 import flwr as fl
@@ -122,6 +133,7 @@ def fit_config(server_round: int):
     return {
         "server_round": server_round,
         "local_epochs": LOCAL_EPOCHS,
+        "enable_oort_utility": FINAL_SELECTOR == "oort",
     }
 
 
@@ -325,7 +337,42 @@ def aggregate_eval_metrics(
 # Proposed strategy
 # ============================================================
 
+
+def make_initial_parameters():
+    import hashlib
+    import torch
+    from flwr.common import ndarrays_to_parameters
+    from client_common import build_vgg16
+
+    seed = int(os.environ.get("BASE_SEED", "1234"))
+
+    # Use a local CPU RNG scope for reproducible initialization.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        model = build_vgg16(num_classes=10)
+
+    # Flower clients exchange model.parameters(), not state_dict().
+    arrays = [
+        p.detach().cpu().numpy().copy()
+        for p in model.parameters()
+    ]
+
+    digest = hashlib.sha256()
+    for arr in arrays:
+        digest.update(arr.tobytes())
+
+    print(
+        "Initial model SHA-256:",
+        digest.hexdigest(),
+        flush=True,
+    )
+
+    del model
+    return ndarrays_to_parameters(arrays)
+
+
 strategy = ProposedWithLogging(
+    initial_parameters=make_initial_parameters(),
     num_clients=NUM_CLIENTS,
     log_dir=LOG_DIR,
     target_accuracy=TARGET_ACCURACY,

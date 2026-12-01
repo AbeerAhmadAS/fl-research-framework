@@ -106,6 +106,14 @@ class DataConfig:
         os.environ.get("BASE_SEED", 1234)
     )
 
+    partition_mode: str = os.environ.get(
+        "PARTITION_MODE", "iid"
+    ).lower()
+
+    dirichlet_alpha: float = float(
+        os.environ.get("DIRICHLET_ALPHA", "0.5")
+    )
+
     lr: float = float(
         os.environ.get("LR", 0.001)
     )
@@ -191,6 +199,80 @@ def partition_indices(
     )
 
 
+def dirichlet_partition_indices(
+    dataset,
+    num_clients: int,
+    alpha: float,
+    seed: int,
+):
+    """
+    Partition dataset indices across clients using a
+    class-wise Dirichlet distribution.
+
+    Smaller alpha -> stronger Non-IID.
+    Larger alpha  -> closer to IID.
+    """
+
+    if alpha <= 0:
+        raise ValueError("DIRICHLET_ALPHA must be > 0.")
+
+    rng = np.random.default_rng(seed)
+
+    # Extract labels from the complete dataset
+    labels = np.array(
+        [dataset[i][1] for i in range(len(dataset))],
+        dtype=np.int64,
+    )
+
+    num_classes = int(labels.max()) + 1
+
+    client_indices = [
+        [] for _ in range(num_clients)
+    ]
+
+    for class_id in range(num_classes):
+
+        # Find all samples belonging to this class
+        class_indices = np.where(
+            labels == class_id
+        )[0]
+
+        rng.shuffle(class_indices)
+
+        # Draw client proportions for this class
+        proportions = rng.dirichlet(
+            np.full(num_clients, alpha)
+        )
+
+        # Convert proportions to split positions
+        split_points = (
+            np.cumsum(proportions)[:-1]
+            * len(class_indices)
+        ).astype(int)
+
+        class_splits = np.split(
+            class_indices,
+            split_points,
+        )
+
+        # Assign class samples to clients
+        for cid, split in enumerate(class_splits):
+            client_indices[cid].extend(
+                split.tolist()
+            )
+
+    # Shuffle each client's final local dataset
+    for cid in range(num_clients):
+        rng.shuffle(client_indices[cid])
+
+        client_indices[cid] = np.array(
+            client_indices[cid],
+            dtype=np.int64,
+        )
+
+    return client_indices
+
+
 # ============================================================
 # Common Flower client
 # ============================================================
@@ -226,11 +308,23 @@ class CommonFlowerClient(fl.client.NumPyClient):
             cfg.data_dir
         )
 
-        shards = partition_indices(
-            num_samples=len(train_ds),
-            num_clients=cfg.num_clients,
-            seed=cfg.base_seed,
-        )
+        if cfg.partition_mode == "iid":
+            shards = partition_indices(
+                num_samples=len(train_ds),
+                num_clients=cfg.num_clients,
+                seed=cfg.base_seed,
+            )
+        elif cfg.partition_mode == "dirichlet":
+            shards = dirichlet_partition_indices(
+                train_ds,
+                cfg.num_clients,
+                cfg.dirichlet_alpha,
+                cfg.base_seed,
+            )
+        else:
+            raise ValueError(
+                f"Unknown PARTITION_MODE: {cfg.partition_mode}"
+            )
 
         client_train_idx = shards[cid]
 
@@ -348,6 +442,11 @@ class CommonFlowerClient(fl.client.NumPyClient):
             )
         )
 
+        enable_oort_utility = (
+            config.get("enable_oort_utility", False) is True
+        )
+        oort_loss_sq_sum = 0.0
+
         start = time.time()
 
         total_loss = 0.0
@@ -375,6 +474,17 @@ class CommonFlowerClient(fl.client.NumPyClient):
 
                 loss.backward()
                 self.opt.step()
+
+                if enable_oort_utility:
+                    with torch.no_grad():
+                        sample_losses = torch.nn.functional.cross_entropy(
+                            logits.detach(),
+                            y,
+                            reduction="none",
+                        )
+                        oort_loss_sq_sum += float(
+                            torch.sum(sample_losses ** 2).cpu()
+                        )
 
                 total_loss += float(
                     loss.detach().cpu()
@@ -436,6 +546,18 @@ class CommonFlowerClient(fl.client.NumPyClient):
             "gpu_memory_mb":
                 float(gpu_memory_mb),
         }
+
+        if enable_oort_utility:
+            oort_stat_utility = num_examples * (
+                oort_loss_sq_sum / max(1, num_examples)
+            ) ** 0.5
+
+            metrics["oort_stat_utility"] = float(
+                oort_stat_utility
+            )
+            metrics["oort_loss_sq_sum"] = float(
+                oort_loss_sq_sum
+            )
 
         print(
             f"[CLIENT {self.cid}] fit: "

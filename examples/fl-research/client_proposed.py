@@ -3,6 +3,9 @@ import time
 import random
 import psutil
 import json
+import math
+import hashlib
+import tempfile
 from dataclasses import dataclass
 from typing import Dict, List, Union
 
@@ -105,6 +108,14 @@ class DataConfig:
 
     num_workers: int = int(
         os.environ.get("NUM_WORKERS", 2)
+    )
+
+    # Profiling performs real optimizer steps on a temporary model.
+    # Each logical client is profiled once per matching cache key.
+    system_profile_batches: int = int(os.environ.get("SYSTEM_PROFILE_BATCHES", "5"))
+    system_profile_warmup: int = int(os.environ.get("SYSTEM_PROFILE_WARMUP", "1"))
+    system_profile_cache_dir: str = os.environ.get(
+        "SYSTEM_PROFILE_CACHE_DIR", ""
     )
 
     # Batch size used only when computing the local data profile.
@@ -579,11 +590,9 @@ class ProposedClient(fl.client.NumPyClient):
         # every training round.
         # ----------------------------------------------------
 
-        self.data_profile = (
-            self._load_or_compute_data_profile()
-        )
 
-        self.print_data_profile()
+        # Data profile is computed only when Proposed requests it.
+        self.data_profile = None
 
 
     # ========================================================
@@ -654,6 +663,164 @@ class ProposedClient(fl.client.NumPyClient):
             f"[CLIENT {self.cid}] "
             f"Released VGG16 model resources."
             )
+
+    # ========================================================
+    # One-time system training and communication profiling
+    # ========================================================
+
+    def _system_profile_cache_path(self, network):
+        """Cache is deliberately opt-in and MUST be inside the user's project."""
+        cache_dir = self.cfg.system_profile_cache_dir
+        if not cache_dir:
+            raise RuntimeError(
+                "SYSTEM_PROFILE_CACHE_DIR must be explicitly set inside your project"
+            )
+        cache_dir = os.path.realpath(cache_dir)
+        project_root = os.path.realpath(os.environ.get("FL_PROJECT_ROOT", ""))
+        if not os.environ.get("FL_PROJECT_ROOT") or not (
+            cache_dir == project_root
+            or cache_dir.startswith(project_root + os.sep)
+        ):
+            raise RuntimeError(
+                "SYSTEM_PROFILE_CACHE_DIR must be within FL_PROJECT_ROOT"
+            )
+        if self.cfg.system_profile_batches < 1 or self.cfg.system_profile_warmup < 0:
+            raise ValueError("Invalid SYSTEM_PROFILE_BATCHES/WARMUP")
+        if self.cfg.network_mode != "simulated":
+            raise ValueError("This patch supports simulated network only")
+        device_id = (
+            torch.cuda.get_device_name(DEVICE)
+            if DEVICE.type == "cuda" else "cpu"
+        )
+        key = {
+            "version": 2,
+            "cid": self.cid,
+            "dataset_path": os.path.realpath(self.cfg.data_dir),
+            "num_clients": self.cfg.num_clients,
+            "base_seed": self.cfg.base_seed,
+            "partition_mode": self.cfg.partition_mode,
+            "dirichlet_alpha": self.cfg.dirichlet_alpha,
+            "num_samples": len(self.train_loader.dataset),
+            "batch_size": self.cfg.batch_size,
+            "profile_batches": self.cfg.system_profile_batches,
+            "warmup": self.cfg.system_profile_warmup,
+            "lr": self.cfg.lr,
+            "device": str(DEVICE),
+            "device_name": device_id,
+            "torch_version": str(torch.__version__),
+            "model": "torchvision_vgg16_imagenet1k_v1_10_classes_sgd",
+            "network": {name: network[name] for name in (
+                "upload_bandwidth_mbps", "download_bandwidth_mbps", "latency_ms"
+            )},
+        }
+        digest = hashlib.sha256(
+            json.dumps(key, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:24]
+        return os.path.join(cache_dir, f"system_profile_cid_{self.cid}_{digest}.json")
+
+    def _load_or_measure_system_time_profile(self, network):
+        """Measure forward+backward+optimizer latency; cache per logical client."""
+        cache_path = self._system_profile_cache_path(network)
+        if os.path.isfile(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as handle:
+                    cached = json.load(handle)
+                if all(
+                    math.isfinite(float(cached[name])) and float(cached[name]) > 0
+                    for name in (
+                        "mean_batch_latency_sec", "model_bytes",
+                        "download_time_sec", "upload_time_sec"
+                    )
+                ):
+                    print(f"[CLIENT {self.cid}] Reusing system profiling cache")
+                    return cached
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+        if not len(self.train_loader.dataset):
+            raise ValueError(f"Client {self.cid} has no training samples")
+        print(f"[CLIENT {self.cid}] Running initial training profiling")
+        self._ensure_model_initialized()
+        durations = []
+        try:
+            self.model.train()
+            # Measure the complete local training step: fetching a batch,
+            # CPU preprocessing, host-to-device transfer and optimizer update.
+            # Only full batches are timed; the final partial batch is excluded.
+            batch_size = int(self.cfg.batch_size)
+            if len(self.train_loader.dataset) < batch_size:
+                raise ValueError(
+                    f"Client {self.cid} has fewer samples than BATCH_SIZE; "
+                    "a full-batch profiling estimate is not available"
+                )
+            loader_iterator = iter(self.train_loader)
+            total_steps = (
+                self.cfg.system_profile_warmup + self.cfg.system_profile_batches
+            )
+            completed_steps = 0
+            while completed_steps < total_steps:
+                if DEVICE.type == "cuda":
+                    torch.cuda.synchronize(DEVICE)
+                start = time.perf_counter()
+                try:
+                    x, y = next(loader_iterator)
+                except StopIteration:
+                    loader_iterator = iter(self.train_loader)
+                    # Reinitialize iterator outside the timed step.
+                    # Its overhead is not included in this estimate.
+                    if DEVICE.type == "cuda":
+                        torch.cuda.synchronize(DEVICE)
+                    start = time.perf_counter()
+                    x, y = next(loader_iterator)
+                if len(y) != batch_size:
+                    # Do not treat a smaller final batch as a full batch.
+                    continue
+                x = x.to(DEVICE)
+                y = y.to(DEVICE)
+                self.opt.zero_grad()
+                logits = self.model(x)
+                loss = self.criterion(logits, y)
+                loss.backward()
+                self.opt.step()
+                if DEVICE.type == "cuda":
+                    torch.cuda.synchronize(DEVICE)
+                elapsed = time.perf_counter() - start
+                if completed_steps >= self.cfg.system_profile_warmup:
+                    durations.append(elapsed)
+                completed_steps += 1
+            mean_latency = sum(durations) / len(durations)
+            size_bytes = int(self.model_bytes)
+        finally:
+            self._release_model()
+
+        # Mbps is decimal megabits per second; latency counted once per transfer.
+        latency_sec = float(network["latency_ms"]) / 1000.0
+        down = float(network["download_bandwidth_mbps"])
+        up = float(network["upload_bandwidth_mbps"])
+        if down <= 0 or up <= 0 or latency_sec < 0:
+            raise ValueError("Invalid simulated network properties")
+        megabits = size_bytes * 8.0 / 1_000_000.0
+        profile = {
+            "mean_batch_latency_sec": float(mean_latency),
+            "model_bytes": size_bytes,
+            "download_time_sec": float(megabits / down + latency_sec),
+            "upload_time_sec": float(megabits / up + latency_sec),
+            "profile_batch_count": len(durations),
+        }
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        # Atomic replacement; never overwrite unrelated files.
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".system_profile_", suffix=".tmp",
+            dir=os.path.dirname(cache_path),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(profile, handle, indent=2)
+            os.replace(tmp_path, cache_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        return profile
 
     # ========================================================
     # Static data-profile cache
@@ -1430,23 +1597,37 @@ class ProposedClient(fl.client.NumPyClient):
             "eligible":
                 bool(eligible),
 
-            "cpu_ok":
-                bool(cpu_ok),
+            "available_ram_mb": float(
+                system_profile["available_ram_mb"]
+            ),
+            "required_ram_mb": float(
+                self.cfg.min_available_ram_mb
+            ),
+            "cpu_count": int(
+                system_profile["cpu_count"]
+            ),
+            "required_cpu_count": int(
+                self.cfg.min_cpu_count
+            ),
+            "gpu_required": bool(
+                self.cfg.require_gpu
+            ),
+            "gpu_available": bool(
+                system_profile["gpu_available"]
+            ),
+            "required_gpu_memory_mb": float(
+                self.cfg.min_free_gpu_memory_mb
+            ),
 
-            "ram_ok":
-                bool(ram_ok),
+            "cpu_ok": bool(cpu_ok),
+            "ram_ok": bool(ram_ok),
+            "gpu_available_ok": bool(gpu_available_ok),
+            "gpu_memory_ok": bool(gpu_memory_ok),
+            "reasons": reasons,
 
-            "gpu_available_ok":
-                bool(gpu_available_ok),
-
-            "gpu_memory_ok":
-                bool(gpu_memory_ok),
-
-            "reasons":
-                reasons,
         }
 
-        # ========================================================
+    # ========================================================
     # Print eligibility result for verification
     # ========================================================
 
@@ -1460,6 +1641,40 @@ class ProposedClient(fl.client.NumPyClient):
             f"========================================\n"
             f"[CLIENT {self.cid}] ELIGIBILITY CHECK\n"
             f"========================================"
+        )
+        print(
+            f"Available RAM: "
+            f"{result['available_ram_mb']:.2f} MiB"
+        )
+
+        print(
+            f"Required RAM: "
+            f"{result['required_ram_mb']:.2f} MiB"
+        )
+
+        print(
+            f"CPU count: "
+            f"{result['cpu_count']}"
+        )
+
+        print(
+            f"Required CPU count: "
+            f"{result['required_cpu_count']}"
+        )
+
+        print(
+            f"GPU required: "
+            f"{result['gpu_required']}"
+        )
+
+        print(
+            f"GPU available: "
+            f"{result['gpu_available']}"
+        )
+
+        print(
+            f"GPU memory threshold: "
+            f"{result['required_gpu_memory_mb']:.2f} MiB"
         )
 
         print(
@@ -1617,6 +1832,13 @@ class ProposedClient(fl.client.NumPyClient):
         conditions can change between rounds.
         """
 
+        if not config.get("enable_proposed_profile", False):
+            return {"cid": int(self.cid)}
+
+        if self.data_profile is None:
+            self.data_profile = self._load_or_compute_data_profile()
+            self.print_data_profile()
+
         # ----------------------------------------------------
         # Static local data profile
         # ----------------------------------------------------
@@ -1742,6 +1964,25 @@ class ProposedClient(fl.client.NumPyClient):
                 ),
         }
 
+        # Report hardware eligibility without requiring training profiling.
+        properties["eligibility_reasons"] = ",".join(
+            eligibility["reasons"]
+        )
+
+        # Only eligible clients perform time-based profiling.
+        if eligibility["eligible"]:
+            time_profile = self._load_or_measure_system_time_profile(
+                system_profile
+            )
+            properties.update({
+                "mean_batch_latency_sec": float(time_profile["mean_batch_latency_sec"]),
+                "model_bytes_profile": int(time_profile["model_bytes"]),
+                "download_time_sec": float(time_profile["download_time_sec"]),
+                "upload_time_sec": float(time_profile["upload_time_sec"]),
+                "training_batch_size": int(self.cfg.batch_size),
+                "training_local_epochs": int(self.cfg.local_epochs),
+            })
+
         # ----------------------------------------------------
         # Class distribution
         # ----------------------------------------------------
@@ -1827,14 +2068,27 @@ class ProposedClient(fl.client.NumPyClient):
 
         self.model.train()
 
+        enable_oort_utility = (
+            config.get("enable_oort_utility", False) is True
+        )
+        oort_loss_sq_sum = 0.0
+
         local_epochs = int(
             config.get(
                 "local_epochs",
                 self.cfg.local_epochs,
             )
         )
+        # FedFS deadline (0 means no deadline).
+        fit_deadline_sec = float(config.get("fit_deadline_sec", 0.0))
+        enable_fedfs = fit_deadline_sec > 0.0
 
-        start = time.time()
+        max_possible_examples = len(self.train_loader.dataset) * local_epochs
+        stopped_by_deadline = False
+
+        if DEVICE.type == "cuda":
+            torch.cuda.synchronize(DEVICE)
+        start = time.perf_counter()
 
         total_loss = 0.0
         num_examples = 0
@@ -1846,6 +2100,14 @@ class ProposedClient(fl.client.NumPyClient):
         for _ in range(local_epochs):
 
             for x, y in self.train_loader:
+                # FedFS: check deadline before processing the next batch
+                if enable_fedfs and num_examples > 0:
+                    if DEVICE.type == "cuda":
+                      torch.cuda.synchronize(DEVICE)
+
+                    if (time.perf_counter() - start) >= fit_deadline_sec:
+                        stopped_by_deadline = True
+                        break
 
                 x = x.to(DEVICE)
                 y = y.to(DEVICE)
@@ -1860,20 +2122,32 @@ class ProposedClient(fl.client.NumPyClient):
                 )
 
                 loss.backward()
-
                 self.opt.step()
+            
+
+                if enable_oort_utility:
+                    with torch.no_grad():
+                        sample_losses = torch.nn.functional.cross_entropy(
+                            logits.detach(),
+                            y,
+                            reduction="none",
+                        )
+                        oort_loss_sq_sum += float(
+                            torch.sum(sample_losses ** 2).cpu()
+                        )
 
                 total_loss += float(
                     loss.detach().cpu()
                 )
-
                 num_examples += x.shape[0]
-
                 num_batches += 1
 
-        fit_duration = (
-            time.time() - start
-        )
+            if stopped_by_deadline:
+                break
+
+        if DEVICE.type == "cuda":
+            torch.cuda.synchronize(DEVICE)
+        fit_duration = time.perf_counter() - start
 
         avg_loss = (
             total_loss
@@ -1884,6 +2158,7 @@ class ProposedClient(fl.client.NumPyClient):
             num_examples
             / max(fit_duration, 1e-9)
         )
+        work_ratio = num_examples / max(1, max_possible_examples)
 
         gpu_memory_mb = 0.0
 
@@ -1922,7 +2197,23 @@ class ProposedClient(fl.client.NumPyClient):
 
             "gpu_memory_mb":
                 float(gpu_memory_mb),
+            "max_possible_examples": int(max_possible_examples),
+            "work_ratio": float(work_ratio),
+            "stopped_by_deadline": bool(stopped_by_deadline),
+            "fit_deadline_sec": float(fit_deadline_sec),
         }
+
+        if enable_oort_utility:
+            oort_stat_utility = num_examples * (
+                oort_loss_sq_sum / max(1, num_examples)
+            ) ** 0.5
+
+            metrics["oort_stat_utility"] = float(
+                oort_stat_utility
+            )
+            metrics["oort_loss_sq_sum"] = float(
+                oort_loss_sq_sum
+            )
 
         print(
             f"[CLIENT {self.cid}] fit: "
@@ -1936,15 +2227,19 @@ class ProposedClient(fl.client.NumPyClient):
             self.model
         )
 
-        num_examples = len(
-           self.train_loader.dataset
+        # FedFS uses actual processed samples as aggregation weight.
+        # Other strategies preserve dataset-size weighting.
+        aggregation_weight = (
+            num_examples
+            if enable_fedfs
+            else len(self.train_loader.dataset)
         )
 
         self._release_model()
 
         return (
             updated_parameters,
-            num_examples,
+            aggregation_weight,
             metrics,
           )
 
@@ -2024,6 +2319,7 @@ class ProposedClient(fl.client.NumPyClient):
             "accuracy": float(acc),
             "eval_loss": float(avg_loss),
             "eval_duration": float(eval_duration),
+           
         }
 
         self._release_model()

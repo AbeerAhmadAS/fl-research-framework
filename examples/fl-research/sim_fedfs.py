@@ -7,7 +7,7 @@ from flwr.common import Scalar
 #File linking:
     #Retrieves clients from client_factory1.py
     #Retrieves strategy from fedfs_with_logging.py
-from client_factory1 import client_fn
+from client_proposed import client_fn
 from fedfs_with_logging import FedFSWithClientLogging
 
 # Reading the experiment settings

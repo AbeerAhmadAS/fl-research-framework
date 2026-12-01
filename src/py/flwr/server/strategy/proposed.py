@@ -613,528 +613,61 @@ class ProposedStrategy(FedAvg):
     def _compute_system_capability_scores(
         self,
         server_round: int,
-        profiles: Dict[
-            str,
-            Dict[str, Scalar],
-        ],
-        eligible_clients: Dict[
-            str,
-            ClientProxy,
-        ],
+        profiles: Dict[str, Dict[str, Scalar]],
+        eligible_clients: Dict[str, ClientProxy],
     ) -> Dict[str, Dict[str, object]]:
+        """Use estimated completion time, rather than resource-score averaging.
+
+        Normalization is best-time / client-time within this round, giving
+        a dimensionless score in (0, 1], higher is better.
         """
-        Compute round-wise normalized system capability scores
-        for all eligible clients.
-
-        Dimensions:
-
-        Compute:
-            Historical training throughput.
-
-        Memory:
-            Available RAM + free GPU memory.
-
-        Network:
-            Upload bandwidth + download bandwidth + latency.
-
-        Reliability:
-            Historical completion rate.
-
-        Historical dimensions are excluded for cold-start
-        clients until real history becomes available.
-        """
-
-        capability_scores: Dict[
-            str,
-            Dict[str, object],
-        ] = {}
-
-        print(
-            f"\n"
-            f"========================================\n"
-            f"[ROUND {server_round}] "
-            f"SYSTEM CAPABILITY ANALYSIS\n"
-            f"========================================"
-        )
-
-        if not eligible_clients:
-            print("No eligible clients.")
-            return capability_scores
-
-        # ----------------------------------------------------
-        # Collect current non-historical metrics
-        # ----------------------------------------------------
-
-        ram_values: List[float] = []
-        gpu_values: List[float] = []
-        upload_values: List[float] = []
-        download_values: List[float] = []
-        latency_values: List[float] = []
-
+        estimates = {}
         for proxy_cid in eligible_clients:
-
-            properties = profiles.get(proxy_cid)
-
-            if properties is None:
+            p = profiles.get(proxy_cid)
+            if p is None:
                 continue
-
-            ram_values.append(
-                float(
-                    properties.get(
-                        "available_ram_mb",
-                        0.0,
-                    )
-                )
-            )
-
-            gpu_values.append(
-                float(
-                    properties.get(
-                        "gpu_free_memory_mb",
-                        0.0,
-                    )
-                )
-            )
-
-            upload_values.append(
-                float(
-                    properties.get(
-                        "upload_bandwidth_mbps",
-                        0.0,
-                    )
-                )
-            )
-
-            download_values.append(
-                float(
-                    properties.get(
-                        "download_bandwidth_mbps",
-                        0.0,
-                    )
-                )
-            )
-
-            latency_values.append(
-                float(
-                    properties.get(
-                        "latency_ms",
-                        0.0,
-                    )
-                )
-            )
-
-        if not ram_values:
-            print(
-                "No valid system capability profiles."
-            )
-            return capability_scores
-
-        # ----------------------------------------------------
-        # Round-wise Min-Max ranges
-        # ----------------------------------------------------
-
-        ram_min = min(ram_values)
-        ram_max = max(ram_values)
-
-        gpu_min = min(gpu_values)
-        gpu_max = max(gpu_values)
-
-        upload_min = min(upload_values)
-        upload_max = max(upload_values)
-
-        download_min = min(download_values)
-        download_max = max(download_values)
-
-        latency_min = min(latency_values)
-        latency_max = max(latency_values)
-
-        # ----------------------------------------------------
-        # Historical throughput range
-        #
-        # Only clients with actual throughput history are
-        # included in this range.
-        # ----------------------------------------------------
-
-        throughput_by_client: Dict[
-            str,
-            float,
-        ] = {}
-
-        for proxy_cid in eligible_clients:
-
-            logical_cid = (
-                self.proxy_to_logical_cid.get(
-                    proxy_cid,
-                    proxy_cid,
-                )
-            )
-
-            history = self.client_history.get(
-                logical_cid
-            )
-
-            if history is None:
-                continue
-
-            throughput_history = history.get(
-                "throughput_history",
-                [],
-            )
-
-            if (
-                isinstance(throughput_history, list)
-                and throughput_history
-            ):
-                average_throughput = (
-                    sum(
-                        float(value)
-                        for value in throughput_history
-                    )
-                    / len(throughput_history)
-                )
-
-                throughput_by_client[
-                    proxy_cid
-                ] = average_throughput
-
-        if throughput_by_client:
-            throughput_min = min(
-                throughput_by_client.values()
-            )
-
-            throughput_max = max(
-                throughput_by_client.values()
-            )
-
-        else:
-            throughput_min = None
-            throughput_max = None
-
-        # ----------------------------------------------------
-        # Compute each client's capability dimensions
-        # ----------------------------------------------------
-
-        for proxy_cid in eligible_clients:
-
-            properties = profiles.get(
-                proxy_cid
-            )
-
-            if properties is None:
-                continue
-
-            logical_cid = (
-                self.proxy_to_logical_cid.get(
-                    proxy_cid,
-                    proxy_cid,
-                )
-            )
-
-            # ------------------------------------------------
-            # Memory
-            # ------------------------------------------------
-
-            ram = float(
-                properties.get(
-                    "available_ram_mb",
-                    0.0,
-                )
-            )
-
-            gpu_memory = float(
-                properties.get(
-                    "gpu_free_memory_mb",
-                    0.0,
-                )
-            )
-
-            ram_score = (
-                self._normalize_higher_is_better(
-                    ram,
-                    ram_min,
-                    ram_max,
-                )
-            )
-
-            gpu_score = (
-                self._normalize_higher_is_better(
-                    gpu_memory,
-                    gpu_min,
-                    gpu_max,
-                )
-            )
-
-            memory_score = (
-                ram_score
-                + gpu_score
-            ) / 2.0
-
-            # ------------------------------------------------
-            # Network
-            # ------------------------------------------------
-
-            upload = float(
-                properties.get(
-                    "upload_bandwidth_mbps",
-                    0.0,
-                )
-            )
-
-            download = float(
-                properties.get(
-                    "download_bandwidth_mbps",
-                    0.0,
-                )
-            )
-
-            latency = float(
-                properties.get(
-                    "latency_ms",
-                    0.0,
-                )
-            )
-
-            upload_score = (
-                self._normalize_higher_is_better(
-                    upload,
-                    upload_min,
-                    upload_max,
-                )
-            )
-
-            download_score = (
-                self._normalize_higher_is_better(
-                    download,
-                    download_min,
-                    download_max,
-                )
-            )
-
-            latency_score = (
-                self._normalize_lower_is_better(
-                    latency,
-                    latency_min,
-                    latency_max,
-                )
-            )
-
-            network_score = (
-                upload_score
-                + download_score
-                + latency_score
-            ) / 3.0
-
-            # ------------------------------------------------
-            # Compute
-            # ------------------------------------------------
-
-            compute_score = None
-            historical_throughput = None
-
-            if proxy_cid in throughput_by_client:
-
-                historical_throughput = (
-                    throughput_by_client[
-                        proxy_cid
-                    ]
-                )
-
+            try:
+                n = int(p["num_samples"])
+                b = int(p["training_batch_size"])
+                epochs = int(p["training_local_epochs"])
+                batch_latency = float(p["mean_batch_latency_sec"])
+                down = float(p["download_time_sec"])
+                up = float(p["upload_time_sec"])
                 if (
-                    throughput_min is not None
-                    and throughput_max is not None
+                    n <= 0 or b <= 0 or epochs <= 0
+                    or not all(math.isfinite(v) for v in (batch_latency, down, up))
+                    or batch_latency <= 0 or down <= 0 or up <= 0
                 ):
-                    compute_score = (
-                        self._normalize_higher_is_better(
-                            historical_throughput,
-                            throughput_min,
-                            throughput_max,
-                        )
-                    )
+                    raise ValueError("Non-positive or non-finite profiling values")
+                train = math.ceil(n / b) * batch_latency * epochs
+                total = train + down + up
+                estimates[proxy_cid] = (train, down, up, total)
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                print(f"[ROUND {server_round}] Skipping {proxy_cid}: {exc}")
 
-            # ------------------------------------------------
-            # Reliability
-            # ------------------------------------------------
-
-            reliability_score = None
-            completion_rate = None
-
-            history = self.client_history.get(
-                logical_cid
-            )
-
-            if history is not None:
-
-                selected_count = int(
-                    history.get(
-                        "selected_count",
-                        0,
-                    )
-                )
-
-                successful_count = int(
-                    history.get(
-                        "successful_count",
-                        0,
-                    )
-                )
-
-                if selected_count > 0:
-
-                    completion_rate = (
-                        successful_count
-                        / selected_count
-                    )
-
-                    reliability_score = max(
-                        0.0,
-                        min(
-                            1.0,
-                            completion_rate,
-                        ),
-                    )
-
-            # ------------------------------------------------
-            # Available-dimension averaging
-            # ------------------------------------------------
-
-            available_dimension_scores = [
-                memory_score,
-                network_score,
-            ]
-
-            if compute_score is not None:
-                available_dimension_scores.append(
-                    compute_score
-                )
-
-            if reliability_score is not None:
-                available_dimension_scores.append(
-                    reliability_score
-                )
-
-            system_capability_score = (
-                sum(available_dimension_scores)
-                / len(available_dimension_scores)
-            )
-
-            # ------------------------------------------------
-            # Store results
-            # ------------------------------------------------
-
-            capability_scores[proxy_cid] = {
-
-                "logical_cid":
-                    logical_cid,
-
-                "ram_score":
-                    float(ram_score),
-
-                "gpu_score":
-                    float(gpu_score),
-
-                "memory_score":
-                    float(memory_score),
-
-                "upload_score":
-                    float(upload_score),
-
-                "download_score":
-                    float(download_score),
-
-                "latency_score":
-                    float(latency_score),
-
-                "network_score":
-                    float(network_score),
-
-                "historical_throughput":
-                    (
-                        float(historical_throughput)
-                        if historical_throughput
-                        is not None
-                        else None
-                    ),
-
-                "compute_score":
-                    (
-                        float(compute_score)
-                        if compute_score
-                        is not None
-                        else None
-                    ),
-
-                "completion_rate":
-                    (
-                        float(completion_rate)
-                        if completion_rate
-                        is not None
-                        else None
-                    ),
-
-                "reliability_score":
-                    (
-                        float(reliability_score)
-                        if reliability_score
-                        is not None
-                        else None
-                    ),
-
-                "system_capability_score":
-                    float(
-                        system_capability_score
-                    ),
+        if not estimates:
+            raise RuntimeError("No valid time profiles for capability scoring")
+        best_time = min(x[3] for x in estimates.values())
+        scores = {}
+        for proxy_cid, (train, down, up, total) in estimates.items():
+            logical_cid = str(self.proxy_to_logical_cid.get(proxy_cid, proxy_cid))
+            score = best_time / total
+            scores[proxy_cid] = {
+                "logical_cid": logical_cid,
+                "estimated_train_time_sec": float(train),
+                "estimated_download_time_sec": float(down),
+                "estimated_upload_time_sec": float(up),
+                "estimated_total_time_sec": float(total),
+                "system_capability_score": float(score),
             }
-
-            # ------------------------------------------------
-            # Print results
-            # ------------------------------------------------
-
             print(
-                f"Logical CID={logical_cid}"
+                f"[ROUND {server_round}] Client={logical_cid}, "
+                f"train={train:.2f}s, download={down:.2f}s, "
+                f"upload={up:.2f}s, total={total:.2f}s, capability={score:.4f}"
             )
-
-            print(
-                f"  Memory score: "
-                f"{memory_score:.4f}"
-            )
-
-            print(
-                f"  Network score: "
-                f"{network_score:.4f}"
-            )
-
-            if compute_score is None:
-                print(
-                    "  Compute score: N/A "
-                    "(cold start)"
-                )
-            else:
-                print(
-                    f"  Compute score: "
-                    f"{compute_score:.4f}"
-                )
-
-            if reliability_score is None:
-                print(
-                    "  Reliability score: N/A "
-                    "(cold start)"
-                )
-            else:
-                print(
-                    f"  Reliability score: "
-                    f"{reliability_score:.4f}"
-                )
-
-            print(
-                f"  System capability score: "
-                f"{system_capability_score:.4f}"
-            )
-
-        return capability_scores
+        return scores
 
 
-
-    
     # ========================================================
     # Initialization selection
     # ========================================================

@@ -269,6 +269,61 @@ class DataConfig:
 # CINIC-10 datasets
 # ============================================================
 
+def split_cinic10_valid_indices(valid_ds):
+    """
+    Deterministic stratified split of the original validation set.
+
+    90% is used for federated training.
+    10% is reserved for FAVOR reward evaluation.
+    """
+    targets = np.asarray(valid_ds.targets)
+    rng = np.random.default_rng(1234)
+
+    train_indices = []
+    validation_indices = []
+
+    for class_id in sorted(np.unique(targets)):
+        indices = np.flatnonzero(targets == class_id)
+        rng.shuffle(indices)
+
+        n_validation = int(len(indices) * 0.10)
+
+        validation_indices.extend(
+            indices[:n_validation].tolist()
+        )
+
+        train_indices.extend(
+            indices[n_validation:].tolist()
+        )
+
+    return sorted(train_indices), sorted(validation_indices)
+
+
+def load_cinic10_validation(data_dir: str):
+    """
+    Independent validation dataset for FAVOR reward calculation.
+    """
+    validation_tfm = transforms.Compose(
+        [
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(
+                mean=(0.485, 0.456, 0.406),
+                std=(0.229, 0.224, 0.225),
+            ),
+        ]
+    )
+
+    valid_ds = datasets.ImageFolder(
+        root=os.path.join(data_dir, "valid"),
+        transform=validation_tfm,
+    )
+
+    _, validation_indices = split_cinic10_valid_indices(valid_ds)
+
+    return Subset(valid_ds, validation_indices)
+
+
 def load_cinic10(data_dir: str):
     """
     Create two views of the local training data:
@@ -347,8 +402,10 @@ def load_cinic10(data_dir: str):
         transform=train_tfm,
     )
 
+    valid_train_indices, _ = split_cinic10_valid_indices(valid_ds)
+
     federated_train_ds = ConcatDataset(
-        [train_ds, valid_ds]
+        [train_ds, Subset(valid_ds, valid_train_indices)]
     )
 
     # --------------------------------------------------------
@@ -366,7 +423,10 @@ def load_cinic10(data_dir: str):
     )
 
     federated_profile_ds = ConcatDataset(
-        [profile_train_ds, profile_valid_ds]
+        [
+            profile_train_ds,
+            Subset(profile_valid_ds, valid_train_indices),
+        ]
     )
 
     # --------------------------------------------------------

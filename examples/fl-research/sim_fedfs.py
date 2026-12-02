@@ -7,7 +7,10 @@ from flwr.common import Scalar
 #File linking:
     #Retrieves clients from client_factory1.py
     #Retrieves strategy from fedfs_with_logging.py
-from client_proposed import client_fn
+from client_proposed import (
+    client_fn,
+    make_initial_parameters,
+)
 from fedfs_with_logging import FedFSWithClientLogging
 
 # Reading the experiment settings
@@ -83,6 +86,7 @@ def main():
     print("=======================================")
 
     strategy = FedFSWithClientLogging(
+        initial_parameters=make_initial_parameters(),
         num_clients=NUM_CLIENTS,
         log_dir=LOG_DIR,
         target_accuracy=TARGET_ACCURACY,

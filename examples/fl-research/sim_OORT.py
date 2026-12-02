@@ -8,7 +8,10 @@ from flwr.common import Scalar
 # File linking:
 # Retrieves clients from client_factory1.py
 # Retrieves strategy from OORT_with_logging.py
-from client_proposed import client_fn
+from client_proposed import (
+    client_fn,
+    make_initial_parameters,
+)
 from OORT_with_logging import OORTWithClientLogging
 
 
@@ -155,6 +158,7 @@ def main():
     print("=======================================")
 
     strategy = OORTWithClientLogging(
+        initial_parameters=make_initial_parameters(),
         num_clients=NUM_CLIENTS,
         log_dir=LOG_DIR,
         target_accuracy=TARGET_ACCURACY,

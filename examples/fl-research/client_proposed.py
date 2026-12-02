@@ -1,4 +1,9 @@
 import os
+
+# Shared pretrained model cache for all strategies.
+os.environ["TORCH_HOME"] = os.path.realpath(
+    os.path.join(os.path.dirname(__file__), "../..", ".torch")
+)
 import time
 import random
 import psutil
@@ -50,6 +55,38 @@ def build_vgg16(num_classes: int = 10) -> nn.Module:
     )
 
     return model
+
+
+def make_initial_parameters():
+    import hashlib
+    import torch
+    from flwr.common import ndarrays_to_parameters
+
+    seed = int(os.environ.get("BASE_SEED", "1234"))
+
+    # Use a local CPU RNG scope for reproducible initialization.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        model = build_vgg16(num_classes=10)
+
+    # Flower clients exchange model.parameters(), not state_dict().
+    arrays = [
+        p.detach().cpu().numpy().copy()
+        for p in model.parameters()
+    ]
+
+    digest = hashlib.sha256()
+    for arr in arrays:
+        digest.update(arr.tobytes())
+
+    print(
+        "Initial model SHA-256:",
+        digest.hexdigest(),
+        flush=True,
+    )
+
+    del model
+    return ndarrays_to_parameters(arrays)
 
 
 def get_params(model: nn.Module) -> List[np.ndarray]:

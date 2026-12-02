@@ -15,7 +15,10 @@ from typing import Dict, List, Tuple
 import flwr as fl
 from flwr.common import Scalar
 
-from client_proposed import client_fn
+from client_proposed import (
+    client_fn,
+    make_initial_parameters,
+)
 #from flwr.server.strategy.proposed import ProposedWithLogging
 from proposed_with_logging import ProposedWithLogging
 
@@ -338,37 +341,6 @@ def aggregate_eval_metrics(
 # ============================================================
 
 
-def make_initial_parameters():
-    import hashlib
-    import torch
-    from flwr.common import ndarrays_to_parameters
-    from client_common import build_vgg16
-
-    seed = int(os.environ.get("BASE_SEED", "1234"))
-
-    # Use a local CPU RNG scope for reproducible initialization.
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
-        model = build_vgg16(num_classes=10)
-
-    # Flower clients exchange model.parameters(), not state_dict().
-    arrays = [
-        p.detach().cpu().numpy().copy()
-        for p in model.parameters()
-    ]
-
-    digest = hashlib.sha256()
-    for arr in arrays:
-        digest.update(arr.tobytes())
-
-    print(
-        "Initial model SHA-256:",
-        digest.hexdigest(),
-        flush=True,
-    )
-
-    del model
-    return ndarrays_to_parameters(arrays)
 
 
 strategy = ProposedWithLogging(
